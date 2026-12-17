@@ -18,9 +18,9 @@ Writes outputs/frontier_curves.json  (the Data Lab / game read this).
 Pure real data. These cards intentionally have truth=null.
 """
 
-import json, os, sys, csv, io, argparse, warnings, math
+import json, os, sys, csv, io, argparse, warnings, math, time
 warnings.filterwarnings("ignore")
-import urllib.request, urllib.parse
+import urllib.request, urllib.parse, urllib.error
 import numpy as np
 
 # reuse the proven pipeline from the training-deck script
@@ -32,18 +32,54 @@ OUT = os.path.join(HERE, "..", "outputs", "frontier_curves.json")
 TAP = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 
 
-def query_open_tois(pool):
-    """Recent OPEN (planet-candidate) TOIs with a period and a reviewable depth."""
-    adql = (
-        "select top {n} toi,tid,tfopwg_disp,pl_orbper,pl_trandep,pl_rade,st_rad,toi_created "
-        "from toi where tfopwg_disp='PC' and pl_orbper is not null "
-        "and pl_trandep between 400 and 60000 "  # visible by eye, not an obvious deep EB
-        "order by toi_created desc"
-    ).format(n=int(pool))
+TOI_COLS = "toi,tid,tfopwg_disp,pl_orbper,pl_trandep,pl_rade,st_rad,toi_created"
+
+
+def _tap_csv(adql, tries=3):
+    """Run one TAP query and return its rows. Retries brief outages (5xx/timeouts);
+    a 403 is the archive's firewall rejecting the query text, so retrying won't help."""
     url = TAP + "?" + urllib.parse.urlencode({"query": adql, "format": "csv"})
     req = urllib.request.Request(url, headers={"User-Agent": "LifeOnOtherPlanets/1.0"})
-    data = urllib.request.urlopen(req, timeout=90).read().decode("utf-8", "replace")
-    return list(csv.DictReader(io.StringIO(data)))
+    for attempt in range(1, tries + 1):
+        try:
+            data = urllib.request.urlopen(req, timeout=90).read().decode("utf-8", "replace")
+            return list(csv.DictReader(io.StringIO(data)))
+        except urllib.error.HTTPError as e:
+            if e.code == 403 or attempt == tries:
+                raise
+            print(f"  . archive returned HTTP {e.code}; retry {attempt}/{tries - 1}")
+        except Exception as e:
+            if attempt == tries:
+                raise
+            print(f"  . archive query error ({e}); retry {attempt}/{tries - 1}")
+        time.sleep(20 * attempt)
+
+
+def query_open_tois(pool, skip_ids=()):
+    """The `pool` most recent OPEN (planet-candidate) TOIs with a period and a
+    reviewable depth, newest first, leaving out any card ids in `skip_ids`.
+
+    Two archive quirks shape this (both found Dec 2026, when the refresh job had
+    been failing with "HTTP Error 403: Forbidden" since late Sep 2026):
+      1. The archive sits behind a Cloudflare firewall that rejects query text it
+         mistakes for an attack: a quoted value such as tfopwg_disp='PC' together
+         with "is not null" gets a 403. So the SQL below has NO quoted strings and
+         no "is not null"; the disposition filter runs here in Python instead.
+      2. The service applies TOP before ORDER BY, so "top 400 ... order by
+         toi_created desc" never meant "the 400 newest": it returned the same
+         first 400 rows of the table every run. So we fetch every matching row
+         (a few thousand, well under 1 MB) and sort + trim here.
+    """
+    adql = (
+        f"select {TOI_COLS} from toi where pl_orbper > 0 "
+        "and pl_trandep between 400 and 60000"  # visible by eye, not an obvious deep EB
+    )
+    rows = _tap_csv(adql)
+    rows = [r for r in rows if (r.get("tfopwg_disp") or "").strip().strip('"') == "PC"]
+    rows.sort(key=lambda r: r.get("toi_created") or "", reverse=True)   # newest first
+    rows = [r for r in rows
+            if "TOI-" + (r.get("toi") or "").strip().strip('"') not in skip_ids]
+    return rows[:int(pool)]
 
 
 # ---------- objective false-positive checks (Candidate check, layer A) ----------
@@ -157,10 +193,14 @@ def main():
 
     print(f"== Fetching up to {args.pool} recent OPEN TOIs from the NASA Exoplanet Archive ==")
     try:
-        rows = query_open_tois(args.pool)
+        rows = query_open_tois(args.pool, existing_ids)
     except Exception as e:
-        print("! TOI query failed:", e); sys.exit(1)
-    print(f"  got {len(rows)} candidate rows; building up to {args.max} cards\n")
+        print("! TOI query failed:", e)
+        if getattr(e, "code", None) == 403:
+            print("  (403 = the archive's Cloudflare firewall rejected the query text;"
+                  " see the notes in query_open_tois)")
+        sys.exit(1)
+    print(f"  got {len(rows)} candidate rows not yet in the deck; building up to {args.max} cards\n")
 
     cards = []
     for r in rows:
